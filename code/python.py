@@ -47,16 +47,43 @@ Usage: send the command .export in the chat, or go to: three dots -> Plugins -> 
 Использование: отправьте команду .export в чате / в чате: три точки -> Плагины -> Экспорт плагинов"""
 
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.0.11"
+__version__ = "1.0.12"
 __icon__ = "MaxExteraPluginsStickers/34"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.10.6"
 
-ENTRY_CLASS = "com.exteraplugins.max_cactus_export.Main"
+ENTRY_CLASS = "com.exteraplugins.plugin_exporter.Main"
 DEX_BEGIN = "__DEX_BEGIN__"
 DEX_END = "__DEX_END__"
 
 FileClass = JavaFile
+
+
+def _safe_join(base_dir, rel_name):
+    base_real = os.path.realpath(base_dir)
+    clean_name = os.path.basename(str(rel_name or "").replace("\\", "/"))
+    if not clean_name or clean_name in (".", ".."):
+        return None
+    target = os.path.realpath(os.path.join(base_real, clean_name))
+    if not (target == base_real or target.startswith(base_real + os.sep)):
+        return None
+    return target
+
+
+def _safe_extract_zip(zf, dest_dir):
+    dest_real = os.path.realpath(dest_dir)
+    for member in zf.infolist():
+        if member.is_dir():
+            continue
+        norm = os.path.normpath(member.filename.replace("\\", "/")).lstrip("/\\")
+        if not norm or norm.startswith("..") or os.path.isabs(norm):
+            continue
+        out_path = os.path.realpath(os.path.join(dest_real, norm))
+        if not out_path.startswith(dest_real + os.sep):
+            continue
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with zf.open(member, "r") as src_f, open(out_path, "wb") as dst_f:
+            dst_f.write(src_f.read())
 
 
 def get_private_field(obj, field_name):
@@ -533,12 +560,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -563,19 +605,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -598,30 +649,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -677,7 +732,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -740,25 +795,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -839,26 +876,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -872,7 +891,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -887,7 +907,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -902,11 +922,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -914,7 +935,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -926,7 +946,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -967,7 +990,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -1119,7 +1142,7 @@ class MaxCactusExport(BasePlugin):
         self.add_menu_item(
             MenuItemData(
                 menu_type=MenuItemType.CHAT_ACTION_MENU,
-                item_id="dumper_open_menu",
+                item_id="plugin_exporter_open_menu",
                 icon="msg_filled_data_sent",
                 text=self._get_string_by_key("menu_item_title"),
                 on_click=lambda _: self._manual_dump(None)
@@ -1243,7 +1266,7 @@ class MaxCactusExport(BasePlugin):
             text=self._get_string_by_key("restore_state"),
             subtext=self._get_string_by_key("restore_state_sub"),
             default=True,
-            icon="avd_theme",
+            icon="msg_theme",
             on_change=lambda v: self._refresh_ui()
         ))
 
@@ -1253,7 +1276,7 @@ class MaxCactusExport(BasePlugin):
                 text=self._get_string_by_key("force_enable"),
                 subtext=self._get_string_by_key("force_enable_sub"),
                 default=False,
-                icon="ic_unlock",
+                icon="msg_secret",
                 on_change=lambda v: self._refresh_ui()
             ))
 
@@ -1287,7 +1310,7 @@ class MaxCactusExport(BasePlugin):
 
         cmd = str(self.get_setting("trigger_command", ".export") or ".export").strip().lower()
 
-        if msg_lower == cmd or msg_lower in (".export", ".sexport"):
+        if msg_lower == cmd:
             if self.metadata_loading:
                 run_on_ui_thread(lambda: BulletinHelper.show_info(self._get_string_by_key("loading_meta")))
                 return HookResult(strategy=HookStrategy.CANCEL)
@@ -1748,7 +1771,9 @@ class MaxCactusExport(BasePlugin):
                 os.makedirs(ds_dir, exist_ok=True)
                 for fname, content in datastores.items():
                     try:
-                        p = os.path.join(ds_dir, fname)
+                        p = _safe_join(ds_dir, fname)
+                        if not p:
+                            continue
                         with open(p, "w", encoding="utf-8") as jf:
                             json.dump(content, jf, ensure_ascii=False)
                     except Exception:
@@ -1759,8 +1784,10 @@ class MaxCactusExport(BasePlugin):
             if files:
                 for fname, enc in files.items():
                     try:
+                        p = _safe_join(files_dir, fname)
+                        if not p:
+                            continue
                         raw = zlib.decompress(base64.b64decode(enc))
-                        p = os.path.join(files_dir, fname)
                         with open(p, "wb") as bf:
                             bf.write(raw)
                     except Exception:
@@ -1771,13 +1798,23 @@ class MaxCactusExport(BasePlugin):
             if prefs:
                 for pname, entries in prefs.items():
                     try:
-                        sp = ctx.getSharedPreferences(pname, 0)
+                        safe_pname = os.path.basename(str(pname or "").replace("\\", "/"))
+                        if not safe_pname or ".." in safe_pname:
+                            continue
+                        sp = ctx.getSharedPreferences(safe_pname, 0)
+                        existing_all = sp.getAll()
                         editor = sp.edit()
                         for k, v in entries.items():
                             if isinstance(v, bool):
                                 editor.putBoolean(k, v)
                             elif isinstance(v, int):
-                                editor.putLong(k, int(v))
+                                cur_v = existing_all.get(k) if existing_all is not None else None
+                                if cur_v is not None and "Long" in type(cur_v).__name__:
+                                    editor.putLong(k, int(v))
+                                elif -2147483648 <= int(v) <= 2147483647:
+                                    editor.putInt(k, int(v))
+                                else:
+                                    editor.putLong(k, int(v))
                             elif isinstance(v, float):
                                 editor.putFloat(k, float(v))
                             elif isinstance(v, str):
@@ -1913,42 +1950,47 @@ class MaxCactusExport(BasePlugin):
                     is_elyx = (meta.get("type") == "elyx" if isinstance(meta, dict) else False) or (raw_filename and raw_filename.endswith(('.elyx', '.eaf')))
 
                     if raw_filename:
-                        target_filename = raw_filename
+                        target_filename = os.path.basename(str(raw_filename).replace("\\", "/"))
                     elif is_elyx:
                         target_filename = f"{pid}.elyx"
                     else:
                         target_filename = f"{pid}.plugin" if b"__DEX_BEGIN__" in code else f"{pid}.py"
 
-                    target_path = os.path.join(plugins_dir, target_filename)
+                    target_path = _safe_join(plugins_dir, target_filename)
+                    if not target_path:
+                        continue
                     with open(target_path, "wb") as f:
                         f.write(code)
 
                     # Для elyx плагина также распаковываем в ElyxPlugins/{pid} и сохраняем архив в archives/
                     if is_elyx:
                         try:
-                            elyx_dest = os.path.join(plugins_dir, "ElyxPlugins", pid)
-                            os.makedirs(elyx_dest, exist_ok=True)
-                            with zipfile.ZipFile(io.BytesIO(code), "r") as zf:
-                                zf.extractall(elyx_dest)
+                            safe_pid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(pid))
+                            elyx_dest = _safe_join(os.path.join(plugins_dir, "ElyxPlugins"), safe_pid)
+                            if elyx_dest:
+                                os.makedirs(elyx_dest, exist_ok=True)
+                                with zipfile.ZipFile(io.BytesIO(code), "r") as zf:
+                                    _safe_extract_zip(zf, elyx_dest)
 
-                            # Страховка для Chaquopy/Elyx: гарантируем наличие __init__.py во всех поддиректориях пакета с Python файлами
-                            for root, dirs, files in os.walk(elyx_dest):
-                                has_py = any(f.endswith((".py", ".pyc")) for f in files)
-                                if has_py and "__init__.py" not in files and "__init__.pyc" not in files:
-                                    try:
-                                        with open(os.path.join(root, "__init__.py"), "w", encoding="utf-8") as f_init:
-                                            f_init.write("# init\n")
-                                    except Exception:
-                                        pass
+                                # Страховка для Chaquopy/Elyx: гарантируем наличие __init__.py во всех поддиректориях пакета с Python файлами
+                                for root, dirs, files in os.walk(elyx_dest):
+                                    has_py = any(f.endswith((".py", ".pyc")) for f in files)
+                                    if has_py and "__init__.py" not in files and "__init__.pyc" not in files:
+                                        try:
+                                            with open(os.path.join(root, "__init__.py"), "w", encoding="utf-8") as f_init:
+                                                f_init.write("# init\n")
+                                        except Exception:
+                                            pass
                         except Exception:
                             traceback.print_exc()
 
                         try:
                             arch_dir = os.path.join(plugins_dir, "ElyxPlugins", "archives")
                             os.makedirs(arch_dir, exist_ok=True)
-                            arch_dest = os.path.join(arch_dir, target_filename)
-                            with open(arch_dest, "wb") as af:
-                                af.write(code)
+                            arch_dest = _safe_join(arch_dir, target_filename)
+                            if arch_dest:
+                                with open(arch_dest, "wb") as af:
+                                    af.write(code)
                         except Exception:
                             pass
 
@@ -1993,10 +2035,12 @@ class MaxCactusExport(BasePlugin):
                             self._invoke_native_load(engine, target_path, existing)
                             self._set_plugin_enabled(pid, True)
                         else:
+                            if not existing:
+                                self._invoke_native_load(engine, target_path, None)
                             self._set_plugin_enabled(pid, False)
-                            if existing and hasattr(pc, 'unloadPlugin'):
+                            if engine and hasattr(engine, 'unloadPlugin'):
                                 try:
-                                    pc.unloadPlugin(pid)
+                                    engine.unloadPlugin(pid)
                                 except Exception:
                                     pass
 

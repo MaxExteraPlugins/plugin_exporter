@@ -1,4 +1,4 @@
-package com.exteraplugins.max_cactus_export;
+package com.exteraplugins.plugin_exporter;
 
 import android.content.Context;
 import android.graphics.Typeface;
